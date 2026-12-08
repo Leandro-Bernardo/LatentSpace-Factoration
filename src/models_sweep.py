@@ -35,7 +35,7 @@ def main():
         data_module = Dataset(experiment_config)
         data_module.prepare_data()
 
-        metadata = DatasetMetadata.from_yaml(f"{experiment_config.analyte}_metadata.yaml")
+        metadata = DatasetMetadata.from_yaml(f"{experiment_config.analyte}_metadata.yaml", f"{experiment_config.analyte}_stats.yaml")
 
         # Assures the processed dataset is suited for the training configuration.
         assert (metadata.datatype == "preprocessed_pmf_feature_maps" and experiment_config.fine_tune_or_train_cnn is False) \

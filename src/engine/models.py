@@ -4,12 +4,13 @@ from torch.func import functional_call
 from torchvision import models
 from torchvision.models import get_model
 from torchvision.models.feature_extraction import create_feature_extractor
-from typing import Tuple, List, Dict, Any, Optional, Callable
+from typing import Tuple, List, Dict, Any, Optional, Callable, Literal
 from MABIDs import chemical_analysis as ca
 import yaml, os
 from collections import OrderedDict
 from MABIDs.chemical_analysis import alkalinity, bisulfite2d, chloride, iron2, iron32d, ph, phosphate, redox, sulfate
 import sys
+import math
 
 sys.modules['chemical_analysis'] = ca
 
@@ -133,10 +134,11 @@ class _FeatureExtractorModelRegistry:
             with torch.no_grad():
                 if in_channels == 1:
                     # Original shape: [out_channels, 3, K_h, K_w] -> New shape: [out_channels, 1, K_h, K_w]
-                    new_conv.weight.data = old_conv.weight.data.mean(dim=1, keepdim=True)
+                    new_conv.weight.data = old_conv.weight.data.sum(dim=1, keepdim=True)
                 else:
                     # Gerenic case.
-                    new_conv.weight.data = old_conv.weight.data.repeat(1, in_channels // 3 + 1, 1, 1)[:, :in_channels, :, :]
+                    repeated = old_conv.weight.data.repeat(1, in_channels // 3 + 1, 1, 1)[:, :in_channels, :, :]
+                    new_conv.weight.data = repeated * (3.0 / in_channels)
 
                 if old_conv.bias is not None:
                     new_conv.bias.data = old_conv.bias.data.clone()
@@ -198,6 +200,10 @@ class FeatureExtractor(nn.Module):
             if param.is_floating_point():
                 param.requires_grad = not self.freeze_cnn_weights
 
+        # Puts the model in eval mode and disable the batch norm and dropout.
+        if self.freeze_cnn_weights:
+            self.extractor.eval()
+
         # Moves the model to processing device (CPU or GPU).
         self.extractor.to(self.processing_device)
 
@@ -231,10 +237,13 @@ class DynamicClassifier(nn.Module):
         first_dim = nearest_power_of_two(input_dim)
         if first_dim == input_dim:
             first_dim = first_dim // 2
-        dims = [input_dim, first_dim]
 
-        while dims[-1] // 2 >= self.num_classes:
-            dims.append(dims[-1] // 2)
+        if first_dim < self.num_classes:
+            dims = [input_dim]
+        else:
+            dims = [input_dim, first_dim]
+            while dims[-1] // 2 >= self.num_classes:
+                dims.append(dims[-1] // 2)
 
         for i in range(len(dims) - 1):
             layers.append(nn.Dropout(0.3))
@@ -562,48 +571,106 @@ class VGGRegressor(nn.Module):
         x = self.pool(x)
         return self.regressor(x)  # (N, output_dim)
 
-class LSFModel(nn.Module):
-    """Gerencia o backbone convolucional e os cabeçotes de classificação e regressão,
-    particionando o espaço latente em z_clf e z_reg e congelando os pesos dos
-    cabeçotes nas avaliações cruzadas (F_bar e G_bar).
+class GeneralizedLogistic(nn.Module):
+    """Applies a scaled logistic function to the output (logits) of any regressor to constrain predictions to a range.
     """
 
-    def __init__(self, feature_extractor: nn.Module, classifier_model: nn.Module, regressor_model: nn.Module, ):
+    def __init__(self,
+        L: float = 1.0,  # Upper asymptote / ceiling: Defines the maximum limit of the function.
+        b: float = 1.0,  # Position factor at s: Determines the function's value exactly at x = s, where f(s) = K / (1 + b).
+        k: float = 1.0,  # Growth rate or steepness: Controls how abrupt the transition is.
+        x0: float = 0.0, # Horizontal shift: Translates the curve left or right along the x-axis without changing its shape.
+    ):
         super().__init__()
-        self.feature_extractor = feature_extractor
+        if b <= 0:
+            raise ValueError(f"b must be greather than 0 (b = {b}).")
+        self.L = L
+        self.b = b
+        self.k = k
+        self.x0 = x0
+        self._log_b = math.log(b)
+
+    def forward(self, logits: torch.Tensor) -> torch.Tensor:
+        # Mathematically identical form to L / (1 + b * exp(-k * (logits - x0))), without the risk of exponential overflow during training. b = e^ln(b).
+        normalized_concentration = self.L * torch.sigmoid(self.k * (logits - self.x0) - self._log_b)
+        return normalized_concentration
+
+class ModelOutput(nn.Module):
+    """Padroniza a saída final da rede para (predicted_value, raw_or_normalized_output):
+    - classifier: classe_predita, logits
+    - regressor:  concentracao_real_predita, logits (concentracao predita normalizada pela funcao logistica)
+    - lsf: predições: Dict["classe_predita", "concentracao_real_predita"], logits: Dict[logits_reg_for_F, logits_clf_for_G, logits_reg_for_F_bar, logits_clf_for_G_bar]
+    """
+
+    def __init__(self, *, model: Literal["classifier", "regressor", "lsf"], training_median: Optional[float] = None, training_mad: Optional[float] = None, **kwargs, ):
+        super().__init__(**kwargs)
+        if model not in {"classifier", "regressor", "lsf"}:
+            raise ValueError(f"Invalid model '{model}'. Expected 'classifier' or 'regressor'.")
+
+        if (model == "regressor" or model == "lsf") and (training_median is None or training_mad is None):
+            raise ValueError("training_median and training_mad are required when model='regressor'.")
+
+        self.model = model
+        self.register_buffer("training_mad", torch.tensor(0.0 if training_mad is None else training_mad, dtype=torch.float32),)
+        self.register_buffer("training_median", torch.tensor(0.0 if training_median is None else training_median, dtype=torch.float32),)
+
+    def forward(self, model_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.model == "classifier":
+            predicted_class = torch.argmax(model_output, dim=-1)
+            logits = model_output
+            return predicted_class, logits
+
+        elif self.model == "regressor":
+            logits = model_output.squeeze(-1)  # Model`s predicted value, normalized with GeneralizedLogistic.
+            predicted_real_concentration = ((2.0 * logits - 1.0) * (2.5758 * 1.4826 * self.training_mad) + self.training_median) # Denormalized predicted value.
+            return predicted_real_concentration, logits
+
+        elif self.model == "lsf":
+            predictions = {key:value for key, value in model_output.items() if key.startswith("predicted_")}
+            logits = {key:value for key, value in model_output.items() if key.startswith("logits_")}
+            return predictions, logits
+
+class LSFModel(nn.Module):
+    """Manages the classification and regression heads, partitioning the latent space into z_clf and z_reg and freezing the head weights during cross-evaluations (F_bar and G_bar).
+    """
+
+    def __init__(self, classifier_model: nn.Module, regressor_model: nn.Module, ):
+        super().__init__()
         self.classifier_model = classifier_model
         self.regressor_model = regressor_model
 
     @staticmethod
     def _forward_frozen_weights(module: nn.Module, z: torch.Tensor) -> torch.Tensor:
-        """Executa o head (classificador ou regressor) com pesos congelados e buffers protegidos,
-        mantendo o gradiente ativo para atualizar o backbone convolucional.
+        """Runs the head (classifier or regressor) with frozen weights, protected buffers and in eval mode, keeping gradients active to update the convolutional backbone.
         """
+        was_training = {m: m.training for m in module.modules()}
         frozen_params = {k: v.detach() for k, v in module.named_parameters()}
         frozen_buffers = {k: v.detach().clone() for k, v in module.named_buffers()}
-        return functional_call(module, (frozen_params, frozen_buffers), (z,))
+        try:
+            module.eval()
+            return functional_call(module, (frozen_params, frozen_buffers), (z,), strict=True)
+        finally:
+            for m, mode in was_training.items():
+                m.train(mode)
 
-    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
-        # 1. Extrai o espaço latente compartilhado a partir da CNN
-        z = self.feature_extractor(x)
+    def forward(self, z: torch.Tensor) -> dict[str, torch.Tensor]:
 
-        if z.size(1) % 2 != 0:
-            raise ValueError(
-                f"A dimensão latente (dim=1) deve ser par para o particionamento, recebido: {z.size(1)}"
-            )
-
-        # 2. Particiona em dois subespaços disjuntos (funciona para (B, D) ou (B, C, H, W))
+        # 1. Partitions into two disjoint subspaces (works for (B, D) or (B, C, H, W)).
         z_reg, z_clf = torch.chunk(z, chunks=2, dim=1)
 
-        # 3. Passes principais (cabeçote DESCONGELADO + backbone treina o subespaço correto)
-        logits_reg_for_F = self.regressor_model(z_reg)
-        logits_clf_for_G = self.classifier_model(z_clf)
+        # 2. Main passes (UNFROZEN head + backbone trains the correct subspace).
+        predicted_real_value_z_reg, logits_reg_for_F = self.regressor_model(z_reg)  # regressor model with z_reg
+        predicted_class_z_clf, logits_clf_for_G = self.classifier_model(z_clf) # classifier model with z_clas
 
-        # 4. Passes cruzados (cabeçote CONGELADO + backbone expulsa informação do subespaço oposto)
-        logits_reg_for_F_bar = self._forward_frozen_weights(self.regressor_model, z_clf)
-        logits_clf_for_G_bar = self._forward_frozen_weights(self.classifier_model, z_reg)
+        # 3. Cross passes (FROZEN head + backbone expels information from the opposite subspace).
+        predicted_real_value_z_clf, logits_reg_for_F_bar = self._forward_frozen_weights(self.regressor_model, z_clf)  # regressor model with z_class
+        predicted_class_z_reg, logits_clf_for_G_bar = self._forward_frozen_weights(self.classifier_model, z_reg) # classifier model with z_reg
 
         return {
+            "predicted_real_value_z_reg": predicted_real_value_z_reg,
+            "predicted_class_z_clf": predicted_class_z_clf,
+            "predicted_real_value_z_clf": predicted_real_value_z_clf,
+            "predicted_class_z_reg": predicted_class_z_reg,
             "logits_reg_for_F": logits_reg_for_F,
             "logits_reg_for_F_bar": logits_reg_for_F_bar,
             "logits_clf_for_G": logits_clf_for_G,
